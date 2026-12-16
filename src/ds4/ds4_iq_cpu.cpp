@@ -734,22 +734,31 @@ inline float mul_exact(float a, float b) {   // a * b rounded on its own (never 
 #define IQ_F16C IQ_AVX2
 #endif
 
+IQ_F16C inline __m256i iq1s_load4(const uint64_t* t, uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
+    const __m256i va = _mm256_castpd_si256(_mm256_broadcast_sd((const double*) (t + a)));
+    const __m256i vb = _mm256_castpd_si256(_mm256_broadcast_sd((const double*) (t + b)));
+    const __m256i vc = _mm256_castpd_si256(_mm256_broadcast_sd((const double*) (t + c)));
+    const __m256i vd = _mm256_castpd_si256(_mm256_broadcast_sd((const double*) (t + d)));
+    return _mm256_blend_epi32(_mm256_blend_epi32(va, vb, 0x0C), _mm256_blend_epi32(vc, vd, 0xC0), 0xF0);
+}
+
 template <int NT>
 IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
                             int r1) {
     const bool fa = (g_iq1_fma & 1) != 0, ff = (g_iq1_fma & 2) != 0;
-    // index j of a block (chunk j / 4): qs[j] | bits 3 (j % 4) .. + 2 of qh[j / 4] at 8 - qh's word to each of its 4
-    // indices (a byte shuffle), the field to bits 9-11 (a multiply by 512 / 64 / 8 / 1), masked, then down by one
     const __m256i ca = _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7);
     const __m256i cb = _mm256_add_epi8(ca, _mm256_set1_epi8(8));
     const __m256i mul = _mm256_setr_epi16(512, 64, 8, 1, 512, 64, 8, 1, 512, 64, 8, 1, 512, 64, 8, 1);
     const __m256i m0e = _mm256_set1_epi16(0x0E00), k_ones = _mm256_set1_epi8(1);
     const __m128i k14 = _mm_set1_epi16(14), k1 = _mm_set1_epi16(1);
-    constexpr int S = 20;   // blocks a segment (1 pass for DeepSeek nb=20)
-    // the tokens' bsums pair sums (chunk c: bsums[2c] + bsums[2c + 1], as ggml adds them), 8 int16 a block, once a call
+    constexpr int S = 20;
+    alignas(16) int16_t pstack[8 * 32];
     thread_local std::vector<int16_t> pbuf;
-    pbuf.resize((size_t) 8 * NT * nb);
-    int16_t* P = pbuf.data();
+    int16_t* P = pstack;
+    if (NT * nb > 32) {
+        pbuf.resize((size_t) 8 * NT * nb);
+        P = pbuf.data();
+    }
     for (int t = 0; t < NT; ++t)
         for (int i = 0; i < nb; ++i)
             _mm_storeu_si128((__m128i*) (P + 8 * (t * nb + i)), _mm_hadd_epi16(_mm_loadu_si128((const __m128i*) y[t][i].bsums),
@@ -765,7 +774,7 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
         alignas(32) uint16_t ix[S * 32];
         for (int i0 = 0; i0 < nb; i0 += S) {
             const int ns = nb - i0 < S ? nb - i0 : S;
-            for (int k = 0; k < ns; ++k) {   // (stored: the table loads take them as address registers)
+            for (int k = 0; k < ns; ++k) {
                 const block_iq1_s& b = x[i0 + k];
                 const __m256i h = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) b.qh));
                 const __m256i ja = _mm256_or_si256(_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*) b.qs)),
@@ -782,13 +791,13 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
                 const __m128i sl16 = _mm_sign_epi16(ls16, _mm_or_si128(qh, k1));
                 const __m256i L0 = _mm256_broadcastsi128_si256(_mm_unpacklo_epi16(ls16, ls16));
                 const __m256i L1 = _mm256_broadcastsi128_si256(_mm_unpackhi_epi16(ls16, ls16));
-                __m256i sumi[NT];
-                for (int t = 0; t < NT; ++t) sumi[t] = _mm256_setzero_si256();
+                __m256i sum0[NT], sum1[NT];
+                for (int t = 0; t < NT; ++t) sum0[t] = sum1[t] = _mm256_setzero_si256();
 #pragma GCC unroll 4
-                for (int ib = 0; ib < QK_K / 32; ib += 2) {   // a pair of 32-value chunks: decoded once
+                for (int ib = 0; ib < QK_K / 32; ib += 2) {
                     const uint16_t* p = ix + 32 * k + 4 * ib;
-                    const __m256i g1 = _mm256_set_epi64x(iq1s_grid[p[3]], iq1s_grid[p[2]], iq1s_grid[p[1]], iq1s_grid[p[0]]);
-                    const __m256i g2 = _mm256_set_epi64x(iq1s_grid[p[7]], iq1s_grid[p[6]], iq1s_grid[p[5]], iq1s_grid[p[4]]);
+                    const __m256i g1 = iq1s_load4(iq1s_grid, p[0], p[1], p[2], p[3]);
+                    const __m256i g2 = iq1s_load4(iq1s_grid, p[4], p[5], p[6], p[7]);
                     const __m256i Lh = ib < 4 ? L0 : L1;
                     const __m256i c1 = (ib & 2) ? _mm256_shuffle_epi32(Lh, 0xAA) : _mm256_shuffle_epi32(Lh, 0x00);
                     const __m256i c2 = (ib & 2) ? _mm256_shuffle_epi32(Lh, 0xFF) : _mm256_shuffle_epi32(Lh, 0x55);
@@ -796,16 +805,17 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
                         const int8_t* q8 = y[t][i].qs + 32 * ib;
                         const __m256i d1 = _mm256_maddubs_epi16(k_ones, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) q8), g1));
                         const __m256i d2 = _mm256_maddubs_epi16(k_ones, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 + 32)), g2));
-                        sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(_mm256_madd_epi16(d1, c1), _mm256_madd_epi16(d2, c2)));
+                        sum0[t] = _mm256_add_epi32(sum0[t], _mm256_madd_epi16(d1, c1));
+                        sum1[t] = _mm256_add_epi32(sum1[t], _mm256_madd_epi16(d2, c2));
                     }
                 }
-                const float dx = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) x[i].d)));   // (_cvtsh_ss: not in MSVC)
+                const float dx = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) x[i].d)));
                 for (int t = 0; t < NT; ++t) {
                     __m128i ps = _mm_madd_epi16(sl16, _mm_loadu_si128((const __m128i*) (P + 8 * (t * nb + i))));
                     ps = _mm_add_epi32(ps, _mm_shuffle_epi32(ps, 0x4E));
                     ps = _mm_add_epi32(ps, _mm_shuffle_epi32(ps, 0xB1));
                     const float s1v = (float) _mm_cvtsi128_si32(ps), d = y[t][i].d * dx;
-                    accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[t]), accf[t]);
+                    accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sum0[t], sum1[t])), accf[t]);
                     acc1[t] = fa ? std::fma(d, s1v, acc1[t]) : acc1[t] + mul_exact(d, s1v);
                 }
             }
@@ -988,7 +998,7 @@ bool g_iq1m_fma = true;   // IQ1_M's last step one FMA (gcc's build of ggml-cpu)
 bool g_x512_18 = false;   // IQ3_XXS on these rows rather than the ones above (own())
 // IQ2_XXS's / IQ2_S's second-generation rows (maya/kernels/cpu/iq2v_rows.hpp): the form own() took (0: the rows
 // above), and whether a call of several tokens takes it on an AVX-512 CPU too (else the native lane's AVX-512 rows)
-int g_iq2v = 0, g_iq2sv = 0;
+int g_iq2v = 0, g_iq2sv = 0, g_iq2xsv = 0;
 bool g_iq2v_multi = false, g_iq2sv_multi = false;
 // IQ3_XXS's / IQ4_XS's second-generation rows (maya/kernels/cpu/iq3v_rows.hpp): the form own() took (0: IQ3_XXS the
 // rows above, IQ4_XS the native lane's), and whether a call of several tokens takes it too (else those rows)
@@ -1142,7 +1152,10 @@ void own_rows(int type, const uint8_t* w, size_t rb, int n, const void* const* a
     }
     if (type == GGML_TYPE_IQ4_XS) return kc::iq3v::rows_iq4xs(g_iq4v, w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ1_S) return iq1s_rows_n(w, rb, n, act, nt, out, r0, r1);
-    if (type == GGML_TYPE_IQ2_XS) return x512_rows<17>(w, rb, n, act, nt, out, r0, r1);
+    if (type == GGML_TYPE_IQ2_XS) {
+        if (g_iq2xsv > 0) return kc::iq2v::rows(g_iq2xsv, w, rb, n, act, nt, out, r0, r1);
+        return x512_rows<17>(w, rb, n, act, nt, out, r0, r1);
+    }
     if (type == GGML_TYPE_IQ1_M) return x512_rows<29>(w, rb, n, act, nt, out, r0, r1);
 #endif
     (void) type, (void) w, (void) rb, (void) n, (void) act, (void) nt, (void) out, (void) r0, (void) r1;
@@ -1584,13 +1597,39 @@ bool own(int type) {
     const char* a2v = std::getenv("DS4_IQ_AVX2");
     const bool avx2_off = a2v != nullptr && std::atoi(a2v) == 0;
     if (!allowed || ((k == 2 || k == 3) && isa().w512 && avx2_off && !force_avx2) || (k == 4 && !isa().f16c) ||
-        ((k == 5 || k == 6) && x512_from(type) == 0))
+        (k == 5 && x512_from(type) == 0 && !isa().f16c) || (k == 6 && x512_from(type) == 0))
         return false;
     static std::once_flag once[8];
     static bool ok[8];
     std::call_once(once[k], [&] {
         if (k == 7) {   // (IQ4_XS: the second-generation forms against the native lane's rows, nothing before them)
             ok[k] = own_iq4(type, mode == 1);
+            return;
+        }
+        if (k == 5 && x512_from(type) == 0) {   // (IQ2_XS on AVX2+F16C without AVX-512: iq2v v=21)
+            g_iq2xsv = 21;
+            const bool good_xs = own_check(type);
+            if (!good_xs) {
+                g_iq2xsv = 0;
+                ok[k] = false;
+                return;
+            }
+            if (mode == 1) {
+                ok[k] = true;
+                return;
+            }
+            double tn = 1e30, tv = 1e30;
+            TvBuf big(type, (size_t) 64 << 20);
+            for (int it = 0; it < 5; ++it) {
+                tn = std::min(tn, time_variant(type, 0, 1, &big));
+                tv = std::min(tv, time_variant(type, 1, 1, &big));
+            }
+            if (tv < tn) {
+                ok[k] = true;
+            } else {
+                g_iq2xsv = 0;
+                ok[k] = false;
+            }
             return;
         }
         if (x512_from(type) > 0) {   // (the AVX-512 rows without VBMI: chosen by the CPU, x512_from)
@@ -1811,6 +1850,7 @@ bool own_nt(int type, int nt) {
     if ((type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_S) && isa().w512 && nt > 1 &&
         !(type == GGML_TYPE_IQ2_XXS ? g_iq2v > 0 && g_iq2v_multi : g_iq2sv > 0 && g_iq2sv_multi))
         return false;
+    if (type == GGML_TYPE_IQ2_XS && g_iq2xsv > 0) return true;
     return !x512_type(type) || nt >= x512_from(type);   // (IQ1_M on Zen 4: from 2 tokens)
 #else
     return own(type);

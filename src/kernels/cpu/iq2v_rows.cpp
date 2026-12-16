@@ -40,7 +40,7 @@
 #else
 #define IQX_TARGET(s)
 #endif
-#define IQ_AVX2 IQX_TARGET("avx2,fma")
+#define IQ_AVX2 IQX_TARGET("avx2,fma,f16c")
 // AVX-VNNI's intrinsics: GCC 11, Clang 12, MSVC 2022 (as ds4_gguf_cpu.cpp's MXFP4 tier)
 // (MAYA_NO_AVXVNNI: the assembler has no AVX-VNNI - Rocky / RHEL 9's binutils 2.35 - so the tier is left out,
 //  vnni_form() says so and the AVX2 form runs in its place; CMake checks it)
@@ -63,6 +63,7 @@
 
 namespace maya::kernels::cpu::iq2v {
 namespace {
+IQ_AVX2 inline float h2f_avx2(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 inline float h2f(uint16_t h) {   // F16 -> F32, exactly
     const uint32_t s = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
     uint32_t b;
@@ -113,7 +114,10 @@ struct Tabs {
     alignas(64) uint16_t swi[4][32];   // IQ2_S form 3, pair p: word w <- scale 2 (2 p + w / 16) + (w % 16 >= 8)
     alignas(64) uint8_t qhb[64];       // IQ2_S form 3: word b's high byte <- qh[b / 4]
     alignas(64) uint16_t qhs[32];      // IQ2_S form 3: word b's shift (2 (b % 4))
-    constexpr Tabs() : ctrl(), hctl(), bit(), sc(), fld(), wctl(), swi(), qhb(), qhs() {
+    alignas(64) uint8_t xsctl[4][32];  // IQ2_XS, chunk c&3: bytes 4(c&3)+0..3 spread 8x across lanes
+    constexpr Tabs() : ctrl(), hctl(), bit(), sc(), fld(), wctl(), swi(), qhb(), qhs(), xsctl() {
+        for (int c = 0; c < 4; ++c)
+            for (int b = 0; b < 32; ++b) xsctl[c][b] = (uint8_t) (4 * c + (b / 8));
         for (int c = 0; c < 8; ++c)
             for (int b = 0; b < 32; ++b) wctl[c][b] = (uint8_t) (2 * c + (b & 1));
         for (int p = 0; p < 4; ++p)
@@ -141,7 +145,7 @@ constexpr Tabs kT{};
 #endif
 #if IQ2V_PART != 2
 #define IQ2A_NS a2
-#define IQ2A_ATTR IQX_TARGET("avx2,fma")
+#define IQ2A_ATTR IQX_TARGET("avx2,fma,f16c")
 #define IQ2A_VNNI 0
 #include "iq2v_avx2.inc"
 #if defined(IQ2V_AVXVNNI)
@@ -302,9 +306,10 @@ namespace {
 #define IQ2V_ZROWS(f) f<NT>(w, rb, nb, y, o, r0, r1)
 #endif
 
-// rows [r0, r1) of form v for nt tokens, 4 a pass (act: Q8_K rows of n values): v 1-3 IQ2_XXS's forms, 11-13 IQ2_S's
+// rows [r0, r1) of form v for nt tokens, 4 a pass (act: Q8_K rows of n values): v 1-3 IQ2_XXS, 11-13 IQ2_S, 21 IQ2_XS
 template <int NT>
 void pass(int v, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0, int r1) {
+    if (v == 21) return a2::rows2xs<NT>(w, rb, nb, y, o, r0, r1);
     if (v >= 11) {   // (IQ2_S: 10 + its form)
         if (v == 13) return IQ2V_ZROWS(rowszs);
 #if defined(IQ2V_AVXVNNI)

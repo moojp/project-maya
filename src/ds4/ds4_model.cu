@@ -1498,7 +1498,8 @@ struct Model::Impl {
     // stay, keyed by their entries, so the requests of a --parallel step do not upload theirs at each token
     const float* cur_bias = nullptr;
     struct BiasRow {
-        std::string key;
+        uint64_t hash = 0;
+        std::vector<std::pair<int, float>> entries;
         float* row = nullptr;
     };
     std::vector<BiasRow> bias_rows;
@@ -20026,10 +20027,17 @@ struct Model::Impl {
     void set_logit_bias(const std::vector<std::pair<int, float>>& e) {
         cur_bias = nullptr;
         if (e.empty()) return;
-        std::string key;
-        for (const auto& [id, b] : e) key += std::to_string(id) + ':' + std::to_string(b) + ',';
+        uint64_t hval = 14695981039346656037ULL;
+        for (const auto& [id, b] : e) {
+            uint32_t bu = 0;
+            std::memcpy(&bu, &b, sizeof(bu));
+            hval ^= (uint64_t)(uint32_t)id;
+            hval *= 1099511628211ULL;
+            hval ^= (uint64_t)bu;
+            hval *= 1099511628211ULL;
+        }
         for (BiasRow& r : bias_rows)
-            if (r.key == key) {
+            if (r.hash == hval && r.entries == e) {
                 cur_bias = r.row;
                 return;
             }
@@ -20037,7 +20045,7 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         BiasRow r;
         if (bias_rows.size() >= 4) {   // (the oldest row again: its last pick is done before it is written)
-            r = bias_rows.front();
+            r = std::move(bias_rows.front());
             bias_rows.erase(bias_rows.begin());
             cudaStreamSynchronize(d.st);
         } else {
@@ -20054,9 +20062,10 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: the logit_bias row: %s\n", cudaGetErrorString(cudaGetLastError()));
             return;
         }
-        r.key = std::move(key);
-        bias_rows.push_back(r);
-        cur_bias = r.row;
+        r.hash = hval;
+        r.entries = e;
+        bias_rows.push_back(std::move(r));
+        cur_bias = bias_rows.back().row;
     }
 
     // `hist_end`: the pick's penalty history ends there (toks[0 .. hist_end): the tokens up to its row's position)
