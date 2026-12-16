@@ -172,6 +172,7 @@ from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
+from serve import ja_script_guard as ja_guard_api  # noqa: E402
 from serve import glm_dsa_product, glm_dsa_tune  # noqa: E402  (GLM-5.3, glm-dsa: the pack test, its release gate, its knobs)
 from serve import qwen4moe_chat  # noqa: E402  (Qwen4: its end set, its engine's thinking close, its restore points)
 from serve.glm_dsa_template import reads_images  # noqa: E402
@@ -3467,6 +3468,8 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.aliases: list[str] = []
+        self.ja_script_guard = None
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
@@ -3598,6 +3601,32 @@ class Service:
         self.q4_call_id = qwen4moe_chat.call_open_id(tokenizer) if self.q4_turns is not None else None
         # the special literals that stay text inside a message (frontend.mark_literals): every one the vocabulary has
         self.literals = literal_tags(getattr(tokenizer, "special_tokens", None))
+
+    def set_aliases(self, aliases) -> None:
+        if aliases is None:
+            aliases = []
+        if isinstance(aliases, str):
+            aliases = aliases.split(",")
+        if not isinstance(aliases, list) or not all(isinstance(x, str) for x in aliases):
+            raise ValueError(f"aliases={aliases!r}: expected a list of model names")
+        names = []
+        for x in (x.strip() for x in aliases):
+            if x and x != self.model and x not in names:
+                names.append(x)
+        self.aliases = names
+
+    def model_names(self) -> list[str]:
+        return [self.model, *self.aliases]
+
+    def model_for(self, req) -> str:
+        asked = req.get("model") if isinstance(req, dict) else None
+        return asked if isinstance(asked, str) and asked in self.aliases else self.model
+
+    def apply_ja_script_guard(self, req: dict, messages) -> dict:
+        guard = getattr(self, "ja_script_guard", None)
+        if guard is None:
+            return req
+        return guard.apply(req, messages)
 
     def ablate_state(self) -> dict:
         """Refusal ablation as /health and /props tell it: whether the engine loaded a direction (INFO ablate=1), the
@@ -6588,7 +6617,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
 
     def chunk(delta, finish=None):
-        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": svc.model,
+        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": svc.model_for(req),
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
     yield chunk({"role": "assistant", "content": ""})
@@ -6919,7 +6948,7 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
-        "id": mid, "type": "message", "role": "assistant", "model": svc.model, "content": [],
+        "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
         "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
     index, open_kind, used_tool = -1, None, False
 
@@ -7830,7 +7859,8 @@ def make_handler(svc: Service):
                                               ["text", "image", "video"] if isinstance(svc.vision, Vision) else
                                               ["text", "image"],
                                               "output_modalities": ["text"]}}
-                    self._json(200, {"object": "list", "data": [model] if loaded or svc.unloaded else []})
+                    data = [dict(model, id=name) for name in svc.model_names()] if loaded or svc.unloaded else []
+                    self._json(200, {"object": "list", "data": data})
             elif path == "/props":
                 if self._authorized():
                     self._props()
@@ -8246,7 +8276,7 @@ def make_handler(svc: Service):
             sampling["_responses"] = True
             svc.check_request(sampling)
             if req.get("background"):
-                initial = new_response(svc.model, req, status="queued")
+                initial = new_response(svc.model_for(req), req, status="queued")
                 work = lambda cancel, rid: self._response_work(req, sampling, history, validation, owner, cancel, rid, False)
                 svc.response_jobs.store = svc.responses
                 out = svc.response_jobs.submit(owner, initial, history, work)
@@ -8286,6 +8316,9 @@ def make_handler(svc: Service):
             # Shared thinking defaults must be resolved by the same normalizer as request values.
             messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False))
+            if "model" not in sampling and req.get("model"):
+                sampling["model"] = req.get("model")
+            sampling = svc.apply_ja_script_guard(sampling, messages)
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -8305,7 +8338,7 @@ def make_handler(svc: Service):
                 config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective}}
                 run = svc.run(ids, thinking, tools, max_new, sampling, cancel)
                 save = (lambda out: svc.responses.put(owner, out, history)) if req.get("store") and persist else None
-                events = response_events(svc.model, config, run, len(ids), persist=save, response_id=response_id,
+                events = response_events(svc.model_for(req), config, run, len(ids), persist=save, response_id=response_id,
                                          validation=validation, cancel=cancel)
                 yield from events
             finally:
@@ -8323,6 +8356,7 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False))
+            req = svc.apply_ja_script_guard(req, messages)
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -8435,6 +8469,7 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                         qwen4=getattr(svc.template, "qwen4", False))
+            req = svc.apply_ja_script_guard(req, messages)
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
@@ -9271,6 +9306,16 @@ def main() -> int:
     if not svc.loop_guard:
         print("[maya] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
     svc.api_key = a.api_key or cfg.get("api_key", "")
+    try:
+        svc.set_aliases(cfg.get("aliases"))
+        cfg_dir = Path(a.config).resolve().parent if a.config else None
+        svc.ja_script_guard = ja_guard_api.JaScriptGuard.from_config(cfg.get("ja_script_guard"), config_dir=cfg_dir)
+    except ValueError as e:
+        raise SystemExit(f"config: {e}")
+    if svc.aliases:
+        print(f"[maya] aliases: {', '.join(svc.aliases)}", flush=True)
+    if svc.ja_script_guard is not None:
+        print(f"[maya] ja_script_guard: active for {svc.ja_script_guard.summary()}", flush=True)
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
     except ValueError as e:
