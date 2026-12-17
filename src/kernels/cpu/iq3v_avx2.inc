@@ -87,7 +87,7 @@ IQ3A_ATTR void rows3g(const uint8_t* w, size_t rb, int nb, const block_q8_K* con
                     sumi[t] = dacc(dacc(sumi[t], d1, c1), d2, c2);
                 }
             }
-            const float dx = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+            const float dx = h2f_avx2((uint16_t) (blk[0] | (blk[1] << 8)));
             for (int t = 0; t < NT; ++t)
                 accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sumi[t]), accf[t]);
         }
@@ -123,7 +123,6 @@ IQ3A_ATTR void rows3b(const uint8_t* w, size_t rb, int nb, const block_q8_K* con
         const uint32_t* sc = sc2[b & 1];
         const uint8_t* qs = blk + 2;
         nT = prep3(K, (b + 1 < nbt ? blk + BB : blk) + 2 + QK_K / 4, sc2[(b + 1) & 1]);   // (the next block's, ahead)
-        std::atomic_signal_fence(std::memory_order_seq_cst);                                // (sc read from memory)
         __m256i sumi[2 * NT];
         for (int t = 0; t < 2 * NT; ++t) sumi[t] = _mm256_setzero_si256();
         chunk3b<0, NT>(K, qs, T, sc, y, i, sumi);
@@ -134,7 +133,7 @@ IQ3A_ATTR void rows3b(const uint8_t* w, size_t rb, int nb, const block_q8_K* con
         chunk3b<5, NT>(K, qs, T, sc, y, i, sumi);
         chunk3b<6, NT>(K, qs, T, sc, y, i, sumi);
         chunk3b<7, NT>(K, qs, T, sc, y, i, sumi);
-        const float dx = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+        const float dx = h2f_avx2((uint16_t) (blk[0] | (blk[1] << 8)));
         for (int t = 0; t < NT; ++t)
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
                                       _mm256_cvtepi32_ps(_mm256_add_epi32(sumi[2 * t], sumi[2 * t + 1])), accf[t]);
@@ -167,7 +166,6 @@ IQ3A_ATTR void rows4(const uint8_t* w, size_t rb, int nb, const block_q8_K* cons
     int i = 0, r = 0;
     for (long long b = 0; b < nbt; ++b, blk += BB) {
         scales4(blk, scs);
-        std::atomic_signal_fence(std::memory_order_seq_cst);   // (scs read from memory)
         __m256i sumi[2 * NT];
         for (int t = 0; t < 2 * NT; ++t) sumi[t] = _mm256_setzero_si256();
         for (int c = 0; c < QK_K / 32; ++c) {
@@ -180,7 +178,7 @@ IQ3A_ATTR void rows4(const uint8_t* w, size_t rb, int nb, const block_q8_K* cons
                 sumi[2 * t + (c & 1)] = dacc(sumi[2 * t + (c & 1)], d, cv);
             }
         }
-        const float dx = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+        const float dx = h2f_avx2((uint16_t) (blk[0] | (blk[1] << 8)));
         for (int t = 0; t < NT; ++t)
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
                                       _mm256_cvtepi32_ps(_mm256_add_epi32(sumi[2 * t], sumi[2 * t + 1])), accf[t]);
@@ -230,7 +228,7 @@ IQ3A_ATTR void rowsq(const uint8_t* w, size_t rb, int nb, const block_q8_K* cons
             }
             uint16_t dh;
             std::memcpy(&dh, dd + 2 * i, 2);
-            const float dx = h2f(dh);
+            const float dx = h2f_avx2(dh);
             for (int t = 0; t < NT; ++t)
                 accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sumi[t]), accf[t]);
         }

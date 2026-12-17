@@ -43,7 +43,7 @@
 #else
 #define IQX_TARGET(s)
 #endif
-#define IQ_AVX2 IQX_TARGET("avx2,fma")
+#define IQ_AVX2 IQX_TARGET("avx2,fma,f16c")
 // AVX-VNNI's intrinsics: GCC 11, Clang 12, MSVC 2022 (as iq2v_rows.cpp)
 // (MAYA_NO_AVXVNNI: the assembler has no AVX-VNNI - Rocky / RHEL 9's binutils 2.35 - so the tier is left out,
 //  vnni_form() says so and the AVX2 form runs in its place; CMake checks it)
@@ -86,6 +86,7 @@ inline float h2f(uint16_t h) {   // F16 -> F32, exactly
     std::memcpy(&f, &b, 4);
     return f;
 }
+IQ_AVX2 IQ3V_FI float h2f_avx2(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 inline uint32_t u32(const uint8_t* p) {
     uint32_t v;
     std::memcpy(&v, p, 4);
@@ -204,12 +205,12 @@ const Nibs3S& nibs3s() {
 
 #if IQ3V_PART != 2
 #define IQ3A_NS a2
-#define IQ3A_ATTR IQX_TARGET("avx2,fma")
+#define IQ3A_ATTR IQX_TARGET("avx2,fma,f16c")
 #define IQ3A_VNNI 0
 #include "iq3v_avx2.inc"
 #if defined(IQ3V_AVXVNNI)
 #define IQ3A_NS a2v
-#define IQ3A_ATTR IQX_TARGET("avx2,fma,avxvnni")
+#define IQ3A_ATTR IQX_TARGET("avx2,fma,f16c,avxvnni")
 #define IQ3A_VNNI 1
 #include "iq3v_avx2.inc"
 #endif
