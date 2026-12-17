@@ -10073,41 +10073,60 @@ struct Model::Impl {
         const char* cf = std::getenv("DS4_LANE_CAL");
         return cf == nullptr ? o.pack + "/lane-times.txt" : std::string(cf) == "none" ? "" : cf;
     }
+    static bool hip_zc_opt() {
+#if defined(MAYA_USE_HIP)
+        static const bool on = [] {
+            const char* v = std::getenv("MAYA_DS4_HIP_ZC");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+#else
+        return false;
+#endif
+    }
     bool one_auto = false;   // the one-GPU path on by default (not by DS4_STREAM_WIN / DS4_LAND): one_gpu_plan may end it
     void one_gpu_path() {
         bool one = false;
         const char* why = "off (v1.1.27's path: not NVIDIA + one GPU)";
 #if !defined(MAYA_USE_HIP)
-        one = devs.size() == 1 && groups.size() == 1 && groups[0].mem.size() == 1 && helper_id < 0;
-        if (one) {
-            cudaDeviceProp pr{};
-            one = cudaGetDeviceProperties(&pr, devs[0].id) == cudaSuccess && pr.integrated == 0;
-            if (!one) (void) cudaGetLastError();
-        }
-        if (one) {
-            why = "on for now (NVIDIA, one GPU: kept if the PCIe lane's plan streams experts from RAM)";
-            const std::string lf = lane_file();
-            if (lane_env_off()) {
-                one = false;
-                why = "off (v1.1.27's path: DS4_STREAM=0, nothing streams)";
-            } else if (std::getenv("DS4_STREAM_FORCE") == nullptr && !lf.empty() &&
-                       pcie::cal_get(lf, lane_scope_key(0) + " | lane") == "off") {
-                one = false;
-                why = "off (v1.1.27's path: this GPU's PCIe lane streamed nothing at an earlier start - lane-times.txt "
-                      "in the pack; delete it to measure again)";
-            } else if (std::getenv("DS4_STREAM_FORCE") == nullptr && !lf.empty() &&
-                       pcie::cal_get(lf, lane_scope_key(0) + " | one") == "off") {
-                one = false;   // (#920: one_gpu_plan's verdict at an earlier start - see there)
-                why = "off (v1.1.27's path: at an earlier start this GPU's CPU lane was faster for every expert in RAM - "
-                      "lane-times.txt in the pack; delete it to measure again)";
+        const bool allow_one = true;
+#else
+        const bool allow_one = hip_zc_opt();
+#endif
+        if (allow_one) {
+            one = devs.size() == 1 && groups.size() == 1 && groups[0].mem.size() == 1 && helper_id < 0;
+            if (one) {
+                cudaDeviceProp pr{};
+                one = cudaGetDeviceProperties(&pr, devs[0].id) == cudaSuccess && pr.integrated == 0;
+                if (!one) (void) cudaGetLastError();
+            }
+            if (one) {
+                why = hip_zc_opt()
+                          ? "on for now (HIP zero-copy opt-in, one GPU: kept if the PCIe lane's plan streams experts from RAM)"
+                          : "on for now (NVIDIA, one GPU: kept if the PCIe lane's plan streams experts from RAM)";
+                const std::string lf = lane_file();
+                if (lane_env_off()) {
+                    one = false;
+                    why = "off (v1.1.27's path: DS4_STREAM=0, nothing streams)";
+                } else if (std::getenv("DS4_STREAM_FORCE") == nullptr && !lf.empty() &&
+                           pcie::cal_get(lf, lane_scope_key(0) + " | lane") == "off") {
+                    one = false;
+                    why = "off (v1.1.27's path: this GPU's PCIe lane streamed nothing at an earlier start - lane-times.txt "
+                          "in the pack; delete it to measure again)";
+                } else if (std::getenv("DS4_STREAM_FORCE") == nullptr && !lf.empty() &&
+                           pcie::cal_get(lf, lane_scope_key(0) + " | one") == "off") {
+                    one = false;   // (#920: one_gpu_plan's verdict at an earlier start - see there)
+                    why = "off (v1.1.27's path: at an earlier start this GPU's CPU lane was faster for every expert in RAM - "
+                          "lane-times.txt in the pack; delete it to measure again)";
+                }
             }
         }
-#endif
         ln_one = one;
         one_auto = one;
         const int w = env_tri("DS4_STREAM_WIN"), d = env_tri("DS4_LAND");
-        ln_win = w < 0 ? one : w != 0;
-        ln_land = d < 0 ? one : d != 0;
+        // On HIP zero-copy opt-in, keep landings and window staging off by default to avoid evicting VRAM experts to SSD.
+        ln_win = w < 0 ? (one && !hip_zc_opt()) : w != 0;
+        ln_land = d < 0 ? (one && !hip_zc_opt()) : d != 0;
         const int r1 = env_tri("DS4_IQ1S_ROWS");   // (1: IQ1_S own multi-token rows off the one-GPU path too)
         gg::iq_cpu_iq1s_rows(r1 < 0 ? one : r1 != 0);
         if (pk.gguf)
@@ -10205,7 +10224,7 @@ struct Model::Impl {
         if (!ln_one && v == nullptr && !pin_by_need()) return false;
         for (const LaneDev& D : ln_dev)   // (an integrated GPU's kernels may read the staging in place: theirs)
             if (D.integrated) return false;
-        return zc_host_ptr() || (pin_by_need() && devs.size() == 1);
+        return zc_host_ptr() || ((pin_by_need() || hip_zc_opt()) && devs.size() == 1);
     }
     void zc_pin() {   // (copy_mode)
         if (NH != 1 || ram_chunks.empty() || !zc_allowed()) return;
