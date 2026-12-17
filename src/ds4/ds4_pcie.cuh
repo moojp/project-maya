@@ -57,6 +57,8 @@ __device__ __forceinline__ unsigned long long pull_clock() {
 __device__ __forceinline__ void pull_nap() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     __nanosleep(500);
+#elif defined(MAYA_USE_HIP)
+    __builtin_amdgcn_s_sleep(2);
 #endif
 }
 
