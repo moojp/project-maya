@@ -46,7 +46,7 @@ TYPES = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 8: ("Q8_0", 32, 34), 30: ("BF16", 1
          23: ("IQ4_XS", 256, 136), 29: ("IQ1_M", 256, 56)}
 # the Engram table types the engine's reader takes (ds4_model.cu, ds4_packinfo.cpp): a table in another type (unsloth's
 # 1214 UD-Q3_K_XL / UD-Q4_K_XL / Q8_0 tables in Q8_0, its BF16 ones) is refused here, with the way round it
-ENGRAM_READS = ("Q6_K", "Q5_K", "IQ4_NL", "MXFP8")
+ENGRAM_READS = ("Q8_0", "Q6_K", "Q5_K", "IQ4_NL", "MXFP8")
 # --sizes: the real sizes of files given as header prefixes ({file name: bytes}) - the pack planned from the first
 # megabytes of each file (--dry-run), nothing else of them read
 SIZES: dict = {}

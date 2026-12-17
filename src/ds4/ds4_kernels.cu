@@ -3303,6 +3303,14 @@ __global__ void engram_dequant_kernel(const uint8_t* __restrict__ rows, const ui
     pdl_wait();
     pdl_trigger();
     const int r = blockIdx.x;
+    if (fmt == 4) {   // ggml Q8_0: int8 codes in rows, fp16 scales (2 bytes/block) in scales
+        for (int e = threadIdx.x; e < hd; e += blockDim.x) {
+            const size_t sb_off = (size_t) r * (hd / 16) + (size_t) (e / 32) * 2;
+            const uint16_t bits = (uint16_t) scales[sb_off] | ((uint16_t) scales[sb_off + 1] << 8);
+            out[(size_t) r * hd + e] = __half2float(__ushort_as_half(bits)) * (float) (int8_t) rows[(size_t) r * hd + e];
+        }
+        return;
+    }
     if (fmt != 0) {   // (ggml Q6_K / IQ4_NL / Q5_K blocks at the row's start: eg_block_value)
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = eg_block_value(rows + (size_t) r * hd, e, fmt);
@@ -4336,7 +4344,15 @@ __global__ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_
     pdl_trigger();
     const int r = blockIdx.x, t = r / cols, c = r - t * cols;
     const uint8_t* rows = src + (size_t) t * per + (size_t) c * hd;
-    const uint8_t* scales = src + (size_t) t * per + (size_t) cols * hd + (size_t) c * (hd / 32);
+    const uint8_t* scales = src + (size_t) t * per + (size_t) cols * hd + (size_t) c * (hd / (fmt == 4 ? 16 : 32));
+    if (fmt == 4) {   // ggml Q8_0: int8 codes in rows, fp16 scales (2 bytes/block) in scales
+        for (int e = threadIdx.x; e < hd; e += blockDim.x) {
+            const size_t sb_off = (size_t) (e / 32) * 2;
+            const uint16_t bits = (uint16_t) scales[sb_off] | ((uint16_t) scales[sb_off + 1] << 8);
+            out[(size_t) r * hd + e] = __half2float(__ushort_as_half(bits)) * (float) (int8_t) rows[e];
+        }
+        return;
+    }
     if (fmt != 0) {   // (ggml Q6_K / IQ4_NL / Q5_K blocks at the row's start: eg_block_value)
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = eg_block_value(rows, e, fmt);

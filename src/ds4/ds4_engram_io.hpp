@@ -106,6 +106,7 @@ struct EgRead {
     uint8_t* dst = nullptr;
     uint8_t* scales = nullptr;
     bool mx8 = false;
+    bool q80 = false;
     int file2 = -1;
     uint64_t off2 = 0;
     uint32_t n2 = 0;
@@ -249,7 +250,7 @@ public:
             return;
         }
         for (const EgRead& r : b.reads) {
-            if (r.mx8 || r.n2 != 0 || r.off > UINT64_MAX - r.n || r.off + r.n > UINT64_MAX - (align - 1)) {
+            if (r.mx8 || r.q80 || r.n2 != 0 || r.off > UINT64_MAX - r.n || r.off + r.n > UINT64_MAX - (align - 1)) {
                 submit(b);
                 return;
             }
@@ -462,19 +463,26 @@ private:
     bool read(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, uint8_t* al, const EgRead& r,
               std::vector<uint8_t>& buf) {
         if (ram_only_) {
-            if (!r.mx8) {
+            if (!r.mx8 && !r.q80) {
                 return copy_ram(r.file, r.off, r.n, r.dst) &&
                        (r.n2 == 0 || copy_ram(r.file2, r.off2, r.n2, r.scales));
             }
             buf.resize(r.n);
             if (!copy_ram(r.file, r.off, r.n, buf.data())) return false;
-            for (uint32_t k = 0; k < r.n / 33; ++k) {
-                r.scales[k] = buf[(size_t) k * 33];
-                std::memcpy(r.dst + (size_t) k * 32, buf.data() + (size_t) k * 33 + 1, 32);
+            if (r.q80) {
+                for (uint32_t k = 0; k < r.n / 34; ++k) {
+                    std::memcpy(r.scales + (size_t) k * 2, buf.data() + (size_t) k * 34, 2);
+                    std::memcpy(r.dst + (size_t) k * 32, buf.data() + (size_t) k * 34 + 2, 32);
+                }
+            } else {
+                for (uint32_t k = 0; k < r.n / 33; ++k) {
+                    r.scales[k] = buf[(size_t) k * 33];
+                    std::memcpy(r.dst + (size_t) k * 32, buf.data() + (size_t) k * 33 + 1, 32);
+                }
             }
             return true;
         }
-        if (r.mx8 && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
+        if ((r.mx8 || r.q80) && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
             os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
             os::fd_t& u = ufds[(size_t) r.file];
             if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) r.file]);
@@ -489,9 +497,16 @@ private:
                     if (!ok || std::memcmp(ref.data(), src, r.n) != 0) ++check_bad_;
                     ++check_n_;
                 }
-                for (uint32_t k = 0; k < r.n / 33; ++k) {   // [scale, 32 codes] -> codes | scales
-                    r.scales[k] = src[(size_t) k * 33];
-                    std::memcpy(r.dst + (size_t) k * 32, src + (size_t) k * 33 + 1, 32);
+                if (r.q80) {   // [fp16 d (2B), 32 int8 codes] -> codes | fp16 scales
+                    for (uint32_t k = 0; k < r.n / 34; ++k) {
+                        std::memcpy(r.scales + (size_t) k * 2, src + (size_t) k * 34, 2);
+                        std::memcpy(r.dst + (size_t) k * 32, src + (size_t) k * 34 + 2, 32);
+                    }
+                } else {
+                    for (uint32_t k = 0; k < r.n / 33; ++k) {   // [scale, 32 codes] -> codes | scales
+                        r.scales[k] = src[(size_t) k * 33];
+                        std::memcpy(r.dst + (size_t) k * 32, src + (size_t) k * 33 + 1, 32);
+                    }
                 }
                 return true;
             }   // (else buffered, below)
@@ -517,7 +532,7 @@ private:
         };
         const os::fd_t f = fd(r.file);
         if (f == os::kBadFd) return false;
-        if (!r.mx8) {
+        if (!r.mx8 && !r.q80) {
             if (!os::pread_full(f, r.dst, r.n, r.off)) return false;
             if (r.n2 == 0) return true;
             const os::fd_t f2 = fd(r.file2);
@@ -525,9 +540,16 @@ private:
         }
         buf.resize(r.n);
         if (!os::pread_full(f, buf.data(), r.n, r.off)) return false;
-        for (uint32_t k = 0; k < r.n / 33; ++k) {   // [scale, 32 codes] -> codes | scales
-            r.scales[k] = buf[(size_t) k * 33];
-            std::memcpy(r.dst + (size_t) k * 32, buf.data() + (size_t) k * 33 + 1, 32);
+        if (r.q80) {
+            for (uint32_t k = 0; k < r.n / 34; ++k) {
+                std::memcpy(r.scales + (size_t) k * 2, buf.data() + (size_t) k * 34, 2);
+                std::memcpy(r.dst + (size_t) k * 32, buf.data() + (size_t) k * 34 + 2, 32);
+            }
+        } else {
+            for (uint32_t k = 0; k < r.n / 33; ++k) {   // [scale, 32 codes] -> codes | scales
+                r.scales[k] = buf[(size_t) k * 33];
+                std::memcpy(r.dst + (size_t) k * 32, buf.data() + (size_t) k * 33 + 1, 32);
+            }
         }
         return true;
     }
